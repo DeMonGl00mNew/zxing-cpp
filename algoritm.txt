@@ -1,0 +1,180 @@
+git clone https://github.com/zxing-cpp/zxing-cpp.git --recursive --depth 1
+git submodule update --init --recursive
+
+
+# Конфигурация с vcpkg
+cmake -S c:\Projects\CPP\zxing-cpp -B c:\Projects\CPP\zxing-cpp\build `
+    -DCMAKE_TOOLCHAIN_FILE=C:/vcpkg/scripts/buildsystems/vcpkg.cmake `
+    -DZXING_EXAMPLES=ON
+
+# Сборка
+cmake --build c:\Projects\CPP\zxing-cpp\build --parallel --config Release
+
+
+# Установить vcpkg (если нет)
+git clone https://github.com/Microsoft/vcpkg.git C:\vcpkg
+cd C:\vcpkg
+.\bootstrap-vcpkg.bat
+
+# Установить OpenCV
+.\vcpkg install opencv:x64-windows
+
+# Интегрировать с системой
+.\vcpkg integrate install
+
+
+Алгоритм распознавания DataMatrix в zxing-cpp
+Общая структура
+Процесс чтения DataMatrix кода состоит из трёх основных этапов:
+
+DMReader::read()
+  ├─ 1. Детекция (DMDetector::Detect)
+  └─ 2. Декодирование (DMDecoder::Decode)
+       ├─ 2a. Извлечение кодовых слов (DMBitLayout)
+       ├─ 2b. Коррекция ошибок (Reed-Solomon)
+       └─ 2c. Парсинг битового потока (DecodedBitStreamParser)
+1. Детекция (DMDetector.cpp)
+В проекте реализовано три алгоритма детекции:
+
+1.1 DetectPure() — быстрый путь для “чистых” изображений
+Работает с монохромными изображениями без поворотов и искажений
+Находит ограничивающий прямоугольник кода
+Подсчитывает переходы чёрный/белый по краям для определения размеров
+Выполняет crop + subsample для получения битовой матрицы
+Очень быстрый, используется как первый шаг
+1.2 DetectNew() — основной алгоритм (EdgeTracer)
+Современный алгоритм на основе трассировки рёбер:
+
+Шаг 1: Поиск L-образного паттерна
+
+- Сканирование изображения по 4 направлениям
+- Трассировка вдоль границы чёрно-белых переходов
+- Поиск характерной L-образной границы (левый и нижний края)
+- Sub-pixel точность размещения сетки
+Шаг 2: Трассировка границ
+
+// follow left leg upwards
+traceLine(dEdge, lineL)      // левая граница вверх
+traceCorner(tl)               // верхний левый угол
+traceLine(dEdge, lineB)       // нижняя граница вправо
+traceCorner(bl, br)           // нижние углы
+Шаг 3: Поиск модулей по переходам
+
+traceGaps(dEdge, lineT, maxStepSize, lineR)  // верхняя граница
+traceGaps(dEdge, lineR, maxStepSize, lineT)  // правая граница
+Подсчёт переходов между модулями
+Определение размеров матрицы (dimT × dimR)
+Шаг 4: Построение регрессионных линий
+
+lineL, lineB, lineT, lineR — 4 регрессионные линии
+- Вычисление пересечений для углов
+- Sub-pixel коррекция позиций углов
+Шаг 5: Сэмплирование сетки
+
+SampleGrid(image, dimT, dimR, PerspectiveTransform(...))
+- Проективная трансформация 4 углов
+- Извлечение битовой матрицы заданного размера
+Преимущества DetectNew:
+
+Работает с низким разрешением (~2 пикселя/модуль)
+Поддерживает quiet-zone шириной в 1 модуль
+Sub-pixel точность
+1.3 DetectOld() — классический алгоритм (fallback)
+Оригинальный алгоритм из ZXing Java:
+
+1. DetectWhiteRect() — поиск белого прямоугольника
+2. Обрезка углов до чёрных пикселей → 4 угла
+3. Подсчёт переходов между углами
+4. Определение размеров по переходам
+5. Коррекция верхнего правого угла
+6. SampleGrid()
+Используется только если tryHarder=true и новые алгоритмы не сработали
+
+2. Декодирование (DMDecoder.cpp)
+2a. Извлечение кодовых слов (DMBitLayout.cpp)
+Алгоритм посещения битов (VisitMatrix):
+
+Следует ISO 16022:2006, Figure F.3-F.6
+
+1. Специальные угловые паттерны (CORNER1-4)
+2. Utah-паттерн (основной 8-битный блок):
+       [-2,-2] [-2,-1]
+       [-1,-2] [-1,-1] [-1, 0]
+       [ 0,-2] [ 0,-1] [ 0, 0]
+
+3. Зигзагообразное сканирование:
+   - Движение вверх-вправо по диагонали
+   - Движение вниз-влево по диагонали
+Извлечение из матрицы с выравнивающими паттернами:
+
+ExtractDataBits() — удаляет alignment patterns
+ix = x + 1 + (x / dataBlockWidth) * 2
+iy = y + 1 + (y / dataBlockHeight) * 2
+2b. Коррекция ошибок (Reed-Solomon)
+CorrectErrors(codewordBytes, numDataCodewords):
+1. Конвертация байтов в целые числа
+2. ReedSolomonDecode(GenericGF::DataMatrixField256())
+3. Копирование исправленных data codewords обратно
+
+Для версии 144×144 есть special fix259:
+- Перераспределение error correction блоков
+DataBlock структура:
+
+struct DataBlock {
+    int numDataCodewords;
+    ByteArray codewords;  // data + error correction
+};
+2c. Парсинг битового потока (DecodedBitStreamParser)
+Режимы кодирования (ISO 16022:2006, 5.2):
+
+Codeword	Режим	Описание
+0	—	Error
+1-128	ASCII	ASCII значение - 1
+129	Pad	Конец данных
+130-229	ASCII	2-значные цифры (value - 130)
+230	C40	Текст верхнего регистра
+231	Base256	Двоичные данные
+232	FNC1	GS1 или AIM
+233	Structured Append	Многосимвольная последовательность
+234	Reader Init	Инициализация считывателя
+235	Upper Shift	Extended ASCII
+236-237	Macro	ISO 15434
+238	ANSI X12	EDI данные
+239	Text	Текст нижнего регистра
+240	EDIFACT	EDI данные
+241	ECI	Extended Channel Interpretation
+242-253	—	Reserved
+254	Unlatch	Выход из режима
+255	—	Not to be used
+Декодирование C40/Text:
+
+DecodeC40OrTextSegment():
+- Triple encoding: (1600×C1) + (40×C2) + C3 + 1
+- Shift значения: 0=базовый, 1=shift1, 2=shift2, 3=shift3
+- Upper Shift для расширенного ASCII
+Base256 декодирование:
+
+DecodeBase256Segment():
+- Unrandomize255State() — удаление рандомизации
+- Длина: 0=остаток символа, <250=прямая, >=250=250×(d1-249)+d2
+3. Обработка особых случаев
+Зеркальное отражение
+if (!res.isValid()) {
+    mirroredRes = DoDecode(FlippedL(bits));
+    // L-образное отражение: (x,y) → (width-1-y, height-1-x)
+}
+Structured Append
+ParseStructuredAppend():
+- symbolSequenceIndicator: index (верхние 4 бита), count (нижние 4 бита)
+- fileId1, fileId2 — идентификатор файла
+Ключевые файлы
+Файл	Назначение
+DMDetector.cpp	Детекция: DetectPure, DetectNew, DetectOld
+DMDecoder.cpp	Декодирование: Reed-Solomon, парсинг
+DMBitLayout.cpp	Раскладка бит: Utah, corner patterns
+DMDataBlock.cpp	Разделение на data blocks
+DMReader.cpp	Основной интерфейс
+Производительность
+DetectPure — самый быстрый (чистые изображения)
+DetectNew — основной, хорошая точность и скорость
+DetectOld — fallback для сложных случаев
